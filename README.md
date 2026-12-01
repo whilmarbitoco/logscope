@@ -19,7 +19,7 @@
 ## Install
 
 ```bash
-git clone <repository-url>
+git clone https://github.com/whilmarbitoco/logscope.git
 cd logscope
 python -m venv .venv
 source .venv/bin/activate        # Windows: .venv\Scripts\activate
