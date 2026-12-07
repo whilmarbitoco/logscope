@@ -4,16 +4,18 @@ import argparse
 from pathlib import Path
 from datetime import datetime
 
+from rich.text import Text
+from textual import events, on
 from textual.app import App, ComposeResult
-from textual.containers import Horizontal, Vertical, VerticalScroll
-from textual.widgets import DataTable, Footer, Header, Input, Static
 from textual.binding import Binding
-from textual import on
+from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.screen import Screen
+from textual.widgets import DataTable, Footer, Header, Input, Static
 
 from . import __version__
 from .ingest import load_events
 from .models import LogEvent
-from .query import execute_query, QueryError
+from .query import QueryError, execute_query, parse_sort_specs, split_pipeline
 
 
 CSS = """
@@ -74,12 +76,8 @@ DataTable > .datatable--cursor {
     color: #FFFFFF;
 }
 #overview {
-    height: 2fr;
-    color: #E5EDF5;
-}
-#tips {
     height: 1fr;
-    color: #94A3B8;
+    color: #E5EDF5;
 }
 #details-row {
     height: 11;
@@ -130,6 +128,14 @@ DataTable > .datatable--cursor {
 .error {
     color: #F87171;
 }
+#help-scroll {
+    height: 1fr;
+    padding: 1 2;
+}
+#help-text {
+    height: auto;
+    padding: 1 2;
+}
 """
 
 
@@ -141,14 +147,88 @@ def severity_style(level: str | None) -> str:
     }.get((level or "").upper(), "#94A3B8")
 
 
+EVENT_COLUMN_FIELDS = ["line_number", "timestamp", "level", "source", "message"]
+EVENT_COLUMN_LABELS = ["#", "TIME", "LEVEL", "SOURCE", "MESSAGE"]
+
+HELP_TEXT = """LogScope Query Help
+
+Pipeline stages run left to right; each stage narrows or transforms the result.
+The first stage is always: logs
+
+SEARCH (raw line text)
+  contains "text" [ignore_case]        substring search
+  not_contains "text" [ignore_case]    negated substring search
+  word "text" [ignore_case]            whole-word search
+  regex "pattern" [case_sensitive]     Python regex (ignore-case by default)
+
+FILTER (on a field; pipeline stages combine as AND)
+  filter FIELD OP value
+  exclude FIELD OP value               negated filter
+  OP: =  ==  !=  >  <  >=  <=  contains  matches "regex"
+      in (a, b, c)  exists  empty  between LOW HIGH
+  Typed comparisons: line_number numeric, level by severity rank,
+  timestamp chronological, list fields match if any element matches.
+
+TRANSFORM / ORDER
+  sort FIELD [asc|desc] (, FIELD [asc|desc])*
+  limit N / offset N / tail N / reverse
+  unique FIELD                         first event per field value
+  group_by FIELD                       counts per value (then only
+                                       sort/limit/offset/tail/reverse)
+  context N                            nearby lines in inspector (0-20)
+
+EXAMPLES
+  logs | filter level >= "ERROR" | sort timestamp desc | limit 100
+  logs | filter http_status_codes >= 500 | group_by ip_addresses | sort count desc
+  logs | filter rce_indicators contains "pipe_to_shell" | unique ip_addresses
+  logs | exclude level = "DEBUG" | sort line_number desc | offset 100 | limit 100
+
+FIELDS
+  source  line_number  timestamp  level  message  raw
+  Extracted: ip_addresses, ipv6_addresses, ip_ports, urls, url_params,
+  url_param_keys, emails, hashes, domains, timestamps, http_status_codes,
+  error_codes, rce_indicators, uuids, cve_ids, mac_addresses, http_methods
+
+KEYS
+  Enter run query - Ctrl+L clear - Ctrl+Q quit
+  Ctrl+C / Ctrl+Shift+C / Ctrl+Y copy (query selection, or selected log line/row)
+  Ctrl+V paste copied text into the query box
+  Terminal paste while results are focused jumps to the query box
+  F1 or :help toggles this help - Up/Down in the query box recalls history
+  Click a results column header to sort by that column
+  Hold Shift+drag to select screen text in most terminals (the TUI captures
+  the mouse for clicks), then use your terminal copy shortcut
+"""
+
+
+class HelpScreen(Screen):
+    BINDINGS = [
+        Binding("escape", "dismiss_help", "Close", show=False),
+        Binding("q", "dismiss_help", "Close", show=False),
+    ]
+
+    def compose(self) -> ComposeResult:
+        yield Header()
+        with VerticalScroll(id="help-scroll"):
+            yield Static(Text(HELP_TEXT), id="help-text", classes="panel")
+
+    def action_dismiss_help(self) -> None:
+        self.dismiss()
+
+
 class LogScopeApp(App):
     TITLE = f"LogScope v{__version__}"
     SUB_TITLE = "Format-agnostic log investigation"
     CSS = CSS
     BINDINGS = [
-        Binding("ctrl+c", "quit", "Quit"),
-        Binding("ctrl+q", "quit", "Quit", show=False),
+        Binding("ctrl+q", "quit", "Quit"),
+        Binding("ctrl+c", "copy_selection", "Copy", show=False, priority=True),
+        Binding("ctrl+shift+c", "copy_selection", "Copy", show=False, priority=True),
+        Binding("ctrl+y", "copy_selection", "Copy", show=False, priority=True),
+        Binding("ctrl+v", "paste_to_query", "Paste", show=False, priority=True),
+        Binding("ctrl+shift+v", "paste_to_query", "Paste", show=False, priority=True),
         Binding("ctrl+l", "clear_query", "Clear query"),
+        Binding("f1", "toggle_help", "Help", show=False),
     ]
 
     def __init__(self, initial_file: str | None = None):
@@ -161,6 +241,13 @@ class LogScopeApp(App):
         self.query_history: list[str] = []
         self.source_path: str | None = None
         self.last_query = "logs"
+        self.result_columns: list[str] | None = None
+        self.result_rows: list[list[str]] | None = None
+        self._sort_field: str | None = None
+        self._sort_desc: bool = False
+        self._selected_row_index: int = 0
+        self._history_index: int | None = None
+        self._history_draft: str = ""
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -171,22 +258,13 @@ class LogScopeApp(App):
                 yield DataTable(id="results", cursor_type="row", zebra_stripes=True)
             with Vertical(id="side-column"):
                 yield Static("  LOG OVERVIEW\n\n  Load a file to begin.", id="overview", classes="panel")
-                yield Static(
-                    "  QUERY EXAMPLES\n\n"
-                    '  logs | contains "failed"\n'
-                    '  logs | regex "192\\\\.168"\n'
-                    '  logs | filter level = "ERROR"\n'
-                    "  logs | sort line_number desc\n"
-                    "  logs | contains \"root\" | context 3",
-                    id="tips", classes="panel"
-                )
         with Horizontal(id="details-row"):
             yield Static("  SELECTED EVENT\n\n  No event selected.", id="selected")
             yield Static("  CONTEXT\n\n  Select an event to inspect nearby lines.", id="context")
         with Vertical(id="query-panel"):
             yield Static("  > QUERY TERMINAL   (Enter to execute · Ctrl+L to clear)", id="query-label")
             yield Input(value="logs", placeholder='logs | contains "failed" | limit 100', id="query")
-        yield Static("  Ready  |  Ctrl+C Quit  |  Enter Run  |  Tab Navigate", id="status")
+        yield Static("  Ready  |  Ctrl+Q Quit  |  Enter Run  |  Tab Navigate  |  F1 Help", id="status")
         yield Footer()
 
     def on_mount(self) -> None:
@@ -201,6 +279,194 @@ class LogScopeApp(App):
     def action_clear_query(self) -> None:
         self.query_one("#query", Input).value = ""
 
+    def _set_status(self, text: str) -> None:
+        try:
+            self.query_one("#status", Static).update(text)
+        except Exception:
+            pass
+
+    def action_copy_selection(self) -> None:
+        text = ""
+        focused = getattr(self, "focused", None)
+        if focused is not None and getattr(focused, "id", None) == "query" and isinstance(focused, Input):
+            text = focused.selected_text or focused.value
+        elif self.result_rows is not None:
+            if self.result_rows and 0 <= self._selected_row_index < len(self.result_rows):
+                text = "\t".join(self.result_rows[self._selected_row_index])
+        elif self.selected_event is not None:
+            text = self.selected_event.raw
+        else:
+            try:
+                text = self.query_one("#query", Input).value
+            except Exception:
+                text = ""
+        if not text:
+            self._set_status("  Nothing to copy")
+            return
+        self.copy_to_clipboard(text)
+        self._set_status(f"  Copied {len(text):,} chars to clipboard")
+
+    def action_paste_to_query(self) -> None:
+        try:
+            input_widget = self.query_one("#query", Input)
+        except Exception:
+            return
+        text = self.clipboard
+        if not text:
+            self._set_status("  Clipboard empty — copy with Ctrl+C first, or paste from your terminal")
+            input_widget.focus()
+            return
+        input_widget.focus()
+        start, end = input_widget.selection
+        input_widget.replace(text, start, end)
+        try:
+            input_widget.cursor_position = len(input_widget.value)
+        except Exception:
+            pass
+
+    def _handle_external_paste(self, event: events.Paste) -> bool:
+        """Insert a terminal paste into the query box. Returns True if handled."""
+        control = getattr(event, "control", None)
+        if control is not None and getattr(control, "id", None) == "query":
+            return False  # Delivered to the Input itself; Textual handles it.
+        try:
+            input_widget = self.query_one("#query", Input)
+        except Exception:
+            return False  # e.g. help screen is active; let the event pass.
+        if not event.text:
+            return True
+        line = event.text.splitlines()[0]
+        input_widget.focus()
+        selection = input_widget.selection
+        if selection.is_empty:
+            input_widget.insert_text_at_cursor(line)
+        else:
+            input_widget.replace(line, *selection)
+        return True
+
+    async def on_event(self, event: events.Event) -> None:
+        # Textual's App.on_event forwards Paste straight to the focused widget,
+        # bypassing App.on_paste. Intercept it here when the query box is not
+        # focused so a terminal paste still lands in the query box (and focuses it).
+        if isinstance(event, events.Paste) and not event.is_forwarded:
+            focused = getattr(self, "focused", None)
+            if focused is None or getattr(focused, "id", None) != "query":
+                if self._handle_external_paste(event):
+                    return
+        await super().on_event(event)
+
+    def action_toggle_help(self) -> None:
+        if isinstance(self.screen, HelpScreen):
+            self.screen.dismiss()
+        else:
+            self.push_screen(HelpScreen())
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key not in {"up", "down"}:
+            return
+        focused = getattr(self, "focused", None)
+        if focused is None or getattr(focused, "id", None) != "query":
+            return
+        if not self.query_history:
+            return
+        event.stop()
+        event.prevent_default()
+        input_widget = self.query_one("#query", Input)
+        if event.key == "up":
+            if self._history_index is None:
+                self._history_draft = input_widget.value
+                self._history_index = len(self.query_history) - 1
+            elif self._history_index > 0:
+                self._history_index -= 1
+            input_widget.value = self.query_history[self._history_index]
+        else:
+            if self._history_index is None:
+                return
+            if self._history_index < len(self.query_history) - 1:
+                self._history_index += 1
+                input_widget.value = self.query_history[self._history_index]
+            else:
+                self._history_index = None
+                input_widget.value = self._history_draft
+        try:
+            input_widget.cursor_position = len(input_widget.value)
+        except Exception:
+            pass
+
+    def _column_fields(self) -> list[str]:
+        if self.result_rows is not None:
+            return [column.lower() for column in (self.result_columns or [])]
+        return list(EVENT_COLUMN_FIELDS)
+
+    def _column_labels(self) -> list[str]:
+        if self.result_rows is not None:
+            labels = list(self.result_columns or [])
+        else:
+            labels = list(EVENT_COLUMN_LABELS)
+        if self._sort_field:
+            for index, field in enumerate(self._column_fields()):
+                if index < len(labels) and field.lower() == self._sort_field.lower():
+                    arrow = "▼" if self._sort_desc else "▲"
+                    labels[index] = f"{labels[index]} {arrow}"
+        return labels
+
+    def _sync_sort_from_query(self, query: str) -> None:
+        self._sort_field = None
+        self._sort_desc = False
+        try:
+            stages = split_pipeline(query)
+        except Exception:
+            return
+        for stage in reversed(stages):
+            words = stage.strip().split()
+            if words and words[0].lower() == "sort":
+                try:
+                    specs = parse_sort_specs(stage)
+                except QueryError:
+                    return
+                if specs:
+                    field, descending = specs[0]
+                    self._sort_field = field.lower()
+                    self._sort_desc = descending
+                return
+
+    def _apply_header_sort(self, column_index: int) -> None:
+        fields = self._column_fields()
+        if column_index < 0 or column_index >= len(fields):
+            return
+        field = fields[column_index]
+        if self._sort_field is not None and self._sort_field.lower() == field.lower():
+            descending = not self._sort_desc
+        else:
+            descending = False
+        input_widget = self.query_one("#query", Input)
+        base_query = input_widget.value.strip() or self.last_query or "logs"
+        try:
+            stages = split_pipeline(base_query)
+        except Exception:
+            stages = []
+        if not stages or stages[0].lower() not in {"logs", "all"}:
+            kept = ["logs"]
+        else:
+            kept = [stages[0]] + [
+                stage for stage in stages[1:]
+                if not (stage.strip().split() and stage.strip().split()[0].lower() == "sort")
+            ]
+        new_query = " | ".join(kept + [f"sort {field} {'desc' if descending else 'asc'}"])
+        input_widget.value = new_query
+        try:
+            input_widget.cursor_position = len(new_query)
+        except Exception:
+            pass
+        self._run_query_string(new_query)
+
+    def on_data_table_header_selected(self, event: DataTable.HeaderSelected) -> None:
+        self._apply_header_sort(event.column_index)
+
+    def on_data_table_header_clicked(self, event) -> None:
+        # Older Textual versions name this message HeaderClicked.
+        self._apply_header_sort(event.column_index)
+
     def load_file(self, path: str) -> None:
         try:
             loaded = load_events(path)
@@ -211,6 +477,13 @@ class LogScopeApp(App):
         self.visible_events = list(loaded)
         self.source_path = str(Path(path).expanduser().resolve())
         self.selected_event = loaded[0] if loaded else None
+        self.result_columns = None
+        self.result_rows = None
+        self._sort_field = None
+        self._sort_desc = False
+        self._selected_row_index = 0
+        self._history_index = None
+        self._history_draft = ""
         self.query_one("#topline", Static).update(
             f"  > LogScope v{__version__}  |  Analyzing: {self.source_path}  |  {len(loaded):,} events"
         )
@@ -222,19 +495,22 @@ class LogScopeApp(App):
 
     @on(Input.Submitted, "#query")
     def run_query(self, event: Input.Submitted) -> None:
-        query = event.value.strip()
+        self._run_query_string(event.value)
+
+    def _run_query_string(self, query_text: str) -> None:
+        query = query_text.strip()
         if not query:
             return
         if query.startswith(":open "):
             self.load_file(query[6:].strip().strip('"').strip("'"))
             return
         if query == ":help":
-            self.query_one("#status", Static).update(
-                '  Commands: :open PATH | :help  ·  Query: logs | contains "text" | regex "pattern" | filter FIELD = "value"'
-            )
+            self.action_toggle_help()
             return
         if query not in self.query_history:
             self.query_history.append(query)
+        self._history_index = None
+        self._history_draft = ""
         self.last_query = query
         try:
             result = execute_query(self.events, query)
@@ -242,37 +518,59 @@ class LogScopeApp(App):
             self.query_one("#status", Static).update(f"  [#F87171]Query error:[/] {exc}")
             return
         self.visible_events = result.events
+        self.result_columns = result.columns
+        self.result_rows = result.rows
+        self._selected_row_index = 0
         self.context_size = result.context
         self.selected_event = self.visible_events[0] if self.visible_events else None
+        self._sync_sort_from_query(query)
         self.refresh_display()
+        if result.rows is not None:
+            matched_text = f"{len(result.rows):,} groups"
+        else:
+            matched_text = f"{len(self.visible_events):,} matched"
         self.query_one("#status", Static).update(
             f"  [#4ADE80]Query complete[/]  |  {len(self.events):,} scanned  |  "
-            f"{len(self.visible_events):,} matched  |  {result.description}"
+            f"{matched_text}  |  {result.description}"
         )
 
     def refresh_display(self) -> None:
         table = self.query_one("#results", DataTable)
-        table.clear()
-        for event in self.visible_events[:5000]:
-            level = event.level or "—"
-            message = event.raw.replace("\t", " ").strip()
-            if len(message) > 150:
-                message = message[:147] + "..."
-            table.add_row(
-                str(event.line_number),
-                event.timestamp or "—",
-                f"[{severity_style(event.level)}]{level}[/]",
-                Path(event.source).name,
-                message,
-                key=str(event.event_id),
-            )
-        if self.visible_events:
-            if self.selected_event not in self.visible_events:
-                self.selected_event = self.visible_events[0]
-            try:
-                table.move_cursor(row=self.visible_events.index(self.selected_event))
-            except Exception:
-                pass
+        table.clear(columns=True)
+        labels = self._column_labels()
+        if labels:
+            table.add_columns(*labels)
+        if self.result_rows is not None:
+            for index, row in enumerate(self.result_rows[:5000]):
+                values = (list(row) + [""] * len(labels))[:len(labels)]
+                table.add_row(*values, key=f"row:{index}")
+            if self.result_rows:
+                self._selected_row_index = max(0, min(self._selected_row_index, len(self.result_rows) - 1))
+                try:
+                    table.move_cursor(row=self._selected_row_index)
+                except Exception:
+                    pass
+        else:
+            for event in self.visible_events[:5000]:
+                level = event.level or "—"
+                message = event.raw.replace("\t", " ").strip()
+                if len(message) > 150:
+                    message = message[:147] + "..."
+                table.add_row(
+                    str(event.line_number),
+                    event.timestamp or "—",
+                    f"[{severity_style(event.level)}]{level}[/]",
+                    Path(event.source).name,
+                    message,
+                    key=str(event.event_id),
+                )
+            if self.visible_events:
+                if self.selected_event not in self.visible_events:
+                    self.selected_event = self.visible_events[0]
+                try:
+                    table.move_cursor(row=self.visible_events.index(self.selected_event))
+                except Exception:
+                    pass
         self.update_overview()
         self.update_inspector()
 
@@ -305,6 +603,10 @@ class LogScopeApp(App):
         )
 
     def on_data_table_row_highlighted(self, event: DataTable.RowHighlighted) -> None:
+        if self.result_rows is not None:
+            self._selected_row_index = getattr(event, "cursor_row", 0) or 0
+            self.update_inspector()
+            return
         if event.row_key is None:
             return
         try:
@@ -314,9 +616,30 @@ class LogScopeApp(App):
         except (ValueError, StopIteration):
             return
 
+    def _update_row_inspector(self, selected: Static, context: Static) -> None:
+        rows = self.result_rows or []
+        labels = self.result_columns or []
+        if not rows or not (0 <= self._selected_row_index < len(rows)):
+            selected.update("  [#2DD4BF]SELECTED ROW[/]\n\n  No matching row.")
+            context.update("  [#E879F9]CONTEXT[/]\n\n  Aggregate result — no row selected.")
+            return
+        row = rows[self._selected_row_index]
+        lines = []
+        for index, label in enumerate(labels):
+            value = row[index] if index < len(row) else ""
+            lines.append(f"  {label:<16} {value}")
+        selected.update("[#2DD4BF]  SELECTED ROW[/]\n\n" + "\n".join(lines))
+        context.update(
+            "[#E879F9]  CONTEXT[/]\n\n"
+            f"  Aggregate result\n  {len(rows):,} groups\n  {len(self.visible_events):,} events grouped"
+        )
+
     def update_inspector(self) -> None:
         selected = self.query_one("#selected", Static)
         context = self.query_one("#context", Static)
+        if self.result_rows is not None:
+            self._update_row_inspector(selected, context)
+            return
         event = self.selected_event
         if event is None:
             selected.update("  [#2DD4BF]SELECTED EVENT[/]\n\n  No matching event.")
