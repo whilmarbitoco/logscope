@@ -6,7 +6,7 @@
 
 - Load a text log file from the command line or use `:open PATH` in the query bar.
 - Search raw log content with `contains` or `regex`.
-- Best-effort extraction of timestamps (ISO, syslog, Apache/Nginx, epoch), severity labels, validated IPv4/IPv6 addresses and IP ports, domains, URLs and their query parameters, hashes, email addresses, HTTP status codes and methods, error codes, UUIDs, CVEs, MAC addresses, and possible-RCE indicators (pipe-to-shell, reverse shells, encoded PowerShell, command substitution).
+- Structured-first extraction (JSON and logfmt labelled fields, access-log request lines) with validated fallback detection for timestamps (ISO, syslog, Apache/Nginx, RFC 2822, epoch), severity labels, validated IPv4/IPv6 addresses, CIDR ranges and IP ports, domains, URLs and their query parameters, request paths, user agents, hashes, email addresses, HTTP status codes and methods, error codes, UUIDs, CVEs, MAC addresses, and possible-RCE indicators (pipe-to-shell, reverse shells, encoded PowerShell, command substitution). A learned per-source profile (date-order voting, syslog year anchoring, template position hints, persisted corrections) is applied when a file is opened, and extraction provenance is shown in the inspector.
 - Filter extracted fields, sort results, limit result counts, and show surrounding context.
 - Inspect an event while preserving its original source line number and raw text.
 - Local-only processing; no network calls or AI dependencies.
@@ -45,6 +45,8 @@ You can also launch without a file and load one from the query bar:
 ```
 
 ## Query language
+
+Full reference: [docs/query.md](docs/query.md).
 
 Queries use a simple pipeline syntax. The first stage is `logs`; subsequent stages transform the current result set.
 
@@ -93,9 +95,11 @@ Supported stages:
 
 Unknown fields in `filter`/`sort`/`unique`/`group_by` raise a query error listing available fields.
 
-Available common fields include `source`, `line_number`, `timestamp`, `level`, `message`, and extracted values such as `ip_addresses`, `ipv6_addresses`, `ip_ports`, `domains`, `urls`, `url_params`, `url_param_keys`, `hashes`, `emails`, `timestamps`, `http_status_codes`, `error_codes`, `rce_indicators`, `uuids`, `cve_ids`, `mac_addresses`, and `http_methods`.
+Available common fields include `source`, `line_number`, `timestamp`, `level`, `message`, and extracted values such as `ip_addresses`, `ipv6_addresses`, `ip_ports`, `domains`, `urls`, `url_params`, `url_param_keys`, `hashes`, `emails`, `timestamps`, `http_status_codes`, `error_codes`, `rce_indicators`, `uuids`, `cve_ids`, `mac_addresses`, `http_methods`, `cidrs`, `request_paths`, and `user_agents`.
 
 For extracted multi-value fields, use `filter ip_addresses contains "192.0.2.10"`.
+
+Query-bar profile commands: `:profile` shows the loaded source profile, `:date_order MDY|DMY` sets slash-date interpretation, and `:suppress FIELD VALUE` hides a value. Corrections are saved to `<log-file>.logscope.json` next to the log and applied automatically the next time that log is opened.
 
 ## Keyboard shortcuts
 
