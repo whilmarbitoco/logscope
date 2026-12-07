@@ -1,4 +1,4 @@
-from logscope.extractors import extract_fields
+from logscope.extractors import SourceProfile, build_source_profile, extract_fields
 
 def test_extracts_common_indicators():
     timestamp, level, fields = extract_fields(
@@ -108,3 +108,142 @@ def test_level_aliases():
     assert level == "CRITICAL"
     _, level, _ = extract_fields("SEVERE database down")
     assert level == "ERROR"
+
+
+def test_invalid_timestamps_rejected():
+    for line in ["2026-99-99T99:99:99Z INFO bad", "at 99:99:99 something", "2026-02-30T08:00:00Z INFO bad"]:
+        timestamp, _, fields = extract_fields(line)
+        assert timestamp is None, line
+        assert fields["timestamps"] == [], line
+
+def test_json_structured_status_and_level():
+    timestamp, level, fields = extract_fields(
+        '{"ts":"2026-12-01T08:30:00Z","level":"error","src_ip":"10.1.2.3","status":500,"msg":"failed https://ex.com/a?x=1"}'
+    )
+    assert timestamp == "2026-12-01T08:30:00Z"
+    assert level == "ERROR"
+    assert fields["http_status_codes"] == ["500"]
+    assert "10.1.2.3" in fields["ip_addresses"]
+    assert fields["url_params"] == ["x=1"]
+
+def test_json_epoch_and_numeric_severity():
+    timestamp, level, fields = extract_fields(
+        '{"timestamp":1735689600,"severity":3,"code":"0xC0000005"}'
+    )
+    assert timestamp == "1735689600"
+    assert level == "ERROR"
+    assert "0xC0000005" in fields["error_codes"]
+
+def test_logfmt_labelled_fields():
+    _, level, fields = extract_fields(
+        'ts=2026-12-01T08:30:00Z level=err src_ip=10.1.2.3 status=503 path="/search?q=test&page=2" ua="Mozilla/5.0 (X11)"'
+    )
+    assert level == "ERROR"
+    assert fields["http_status_codes"] == ["503"]
+    assert fields["request_paths"] == ["/search?q=test&page=2"]
+    assert fields["url_params"] == ["q=test", "page=2"]
+    assert fields["user_agents"] == ["Mozilla/5.0 (X11)"]
+
+def test_access_log_path_params_and_user_agent():
+    _, _, fields = extract_fields(
+        '192.168.1.1 - frank [01/Dec/2026:08:30:00 +0800] "GET /search?q=test HTTP/1.1" 200 2326 '
+        '"https://ref.example/home?r=1" "Mozilla/5.0 (Windows NT 10.0)"'
+    )
+    assert fields["request_paths"] == ["/search?q=test"]
+    assert "q=test" in fields["url_params"]
+    assert "r=1" in fields["url_params"]
+    assert fields["user_agents"] == ["Mozilla/5.0 (Windows NT 10.0)"]
+    assert fields["http_status_codes"] == ["200"]
+    assert fields["http_methods"] == ["GET"]
+
+def test_ipv6_url_and_invalid_urls():
+    _, _, fields = extract_fields("hit http://[2001:db8::1]:8080/a?x=1&y=2 done")
+    assert fields["urls"] == ["http://[2001:db8::1]:8080/a?x=1&y=2"]
+    assert fields["url_params"] == ["x=1", "y=2"]
+    _, _, bad = extract_fields("hit http://example.com:99999/a and http://999.999.1.1/b and http://ok.example/b")
+    assert bad["urls"] == ["http://ok.example/b"]
+
+def test_rfc2822_timestamp():
+    timestamp, _, fields = extract_fields("Mon, 01 Dec 2026 08:30:00 GMT INFO mail")
+    assert timestamp == "Mon, 01 Dec 2026 08:30:00 GMT"
+    assert fields["timestamps"] == ["Mon, 01 Dec 2026 08:30:00 GMT"]
+
+def test_syslog_pri_level():
+    timestamp, level, _ = extract_fields("<134>Dec  1 08:30:00 host app: hello")
+    assert timestamp == "Dec  1 08:30:00"
+    assert level == "INFO"
+
+def test_filenames_are_not_domains():
+    _, _, fields = extract_fields("opened app.py and run.sh then visited example.com")
+    assert fields["domains"] == ["example.com"]
+
+def test_cidr_ranges():
+    _, _, fields = extract_fields("subnet 10.0.0.0/24 and 2001:db8::/32 blocked")
+    assert fields["cidrs"] == ["10.0.0.0/24", "2001:db8::/32"]
+
+def test_errno_space_form():
+    _, _, fields = extract_fields("connect failed errno 111 Connection refused")
+    assert fields["error_codes"] == ["111"]
+
+
+def test_template_hints_learn_unknown_format():
+    lines = [
+        "2026.12.01 event NOTICE peer=10.0.0.1 session opened",
+        "2026.12.01 event NOTICE peer=10.0.0.2 session opened",
+        "2026.12.01 event NOTICE peer=10.0.0.3 session closed",
+        "2026.12.01 event NOTICE peer=10.0.0.4 session opened",
+    ]
+    profile = build_source_profile(lines)
+    all_hints = [hint for group in profile.position_hints.values() for hint in group.values()]
+    assert "timestamps" in all_hints
+    assert "ipv4_addresses" in all_hints
+    _, _, without = extract_fields(lines[0])
+    assert without["timestamps"] == []
+    timestamp, _, fields = extract_fields(lines[0], profile=profile)
+    assert timestamp == "2026.12.01"
+    assert "10.0.0.1" in fields["ip_addresses"]
+
+def test_cef_and_rfc5424():
+    timestamp, level, fields = extract_fields(
+        "<165>1 2026-12-01T08:30:00Z host app 1234 MSGID - failure from 10.0.0.9"
+    )
+    assert timestamp == "2026-12-01T08:30:00Z"
+    assert level == "NOTICE"
+    assert "10.0.0.9" in fields["ip_addresses"]
+
+    _, level, fields = extract_fields(
+        "CEF:0|Vendor|Product|1.0|100|port-scan|7|src=10.9.9.9 spt=1234 msg=scan"
+    )
+    assert level == "ERROR"
+    assert "10.9.9.9" in fields["ip_addresses"]
+
+def test_field_meta_provenance():
+    meta = {}
+    extract_fields('{"level":"error","status":500,"msg":"x 10.0.0.1"}', meta=meta)
+    assert meta["http_status_codes"] == "structured"
+    assert meta["ip_addresses"] == "validated"
+    assert meta["level"] == "structured"
+
+    plain_meta = {}
+    extract_fields("plain INFO hi from 10.0.0.1", meta=plain_meta)
+    assert plain_meta["ip_addresses"] == "validated"
+    assert plain_meta["level"] == "regex"
+
+def test_profile_suppressions_and_extra_patterns():
+    profile = SourceProfile(
+        suppressions={"domains": {"example.com"}},
+        extra_patterns={"phones": [r"\+?\d[\d\-]{7,}\d"]},
+    )
+    _, _, fields = extract_fields(
+        "visited example.com other.org call +1-555-123-4567", profile=profile
+    )
+    assert fields["domains"] == ["other.org"]
+    assert fields["phones"] == ["+1-555-123-4567"]
+
+def test_date_order_voting():
+    profile = build_source_profile([
+        "13/01/2026 10:00:00 INFO a",
+        "02/01/2026 10:00:00 INFO b",
+        "25/12/2026 10:00:00 INFO c",
+    ])
+    assert profile.date_order == "DMY"

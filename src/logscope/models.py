@@ -14,6 +14,8 @@ class LogEvent:
     timestamp: str | None = None
     level: str | None = None
     fields: dict[str, Any] = field(default_factory=dict)
+    field_meta: dict[str, str] = field(default_factory=dict)
+    """Per-field extraction provenance (structured/validated/template/regex/heuristic), when recorded."""
 
     @property
     def message(self) -> str:
