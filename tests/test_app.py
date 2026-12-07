@@ -1,7 +1,8 @@
+import json
 import asyncio
 
 from textual import events
-from textual.widgets import DataTable, Input
+from textual.widgets import DataTable, Input, Static
 
 from logscope.app import HelpScreen, LogScopeApp
 
@@ -176,4 +177,36 @@ def test_external_paste_focuses_query(tmp_path):
             await pilot.pause()
             assert inp.value == "logs | tail 1"
             assert getattr(app.focused, "id", None) == "query"
+    asyncio.run(run())
+
+
+def test_profile_commands_suppress_and_date_order(tmp_path):
+    async def run():
+        log = tmp_path / "custom.log"
+        log.write_text(
+            "2026-12-01T08:00:00Z INFO visited example.com\n"
+            "2026-12-01T08:01:00Z INFO visited other.org\n"
+        )
+        app = LogScopeApp(initial_file=str(log))
+        async with app.run_test(size=(140, 45)) as pilot:
+            await pilot.pause()
+            await submit(app, pilot, ":suppress domains example.com")
+            await pilot.pause()
+            assert app._profile is not None
+            assert app._profile.suppressions.get("domains") == {"example.com"}
+            for event in app.events:
+                assert "example.com" not in event.fields.get("domains", [])
+            sidecar = tmp_path / "custom.log.logscope.json"
+            assert sidecar.is_file()
+            assert json.loads(sidecar.read_text())["suppressions"] == {"domains": ["example.com"]}
+
+            await submit(app, pilot, ":date_order DMY")
+            await pilot.pause()
+            assert app._profile.date_order == "DMY"
+            assert json.loads(sidecar.read_text())["date_order"] == "DMY"
+
+            await submit(app, pilot, ":profile")
+            await pilot.pause()
+            status = app.query_one("#status", Static)
+            assert "date_order=DMY" in repr(status.render())
     asyncio.run(run())

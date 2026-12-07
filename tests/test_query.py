@@ -135,3 +135,29 @@ def test_stage_after_group_by_raises():
         assert False
     except QueryError as exc:
         assert "cannot follow group_by" in str(exc)
+
+
+def test_sort_timestamp_mixed_formats():
+    events = [
+        LogEvent(1, "a.log", 1, "INFO rfc", "Mon, 01 Dec 2026 07:00:00 GMT", "INFO", {}),
+        LogEvent(2, "a.log", 2, "INFO iso", "2026-12-01T08:00:00Z", "INFO", {}),
+    ]
+    result = execute_query(events, "logs | sort timestamp asc")
+    assert lines(result) == [1, 2]
+
+
+def test_date_order_dmy_sort():
+    events = [
+        LogEvent(1, "a.log", 1, "INFO a", "01/12/2026 08:00:00", "INFO", {}),
+        LogEvent(2, "a.log", 2, "INFO b", "12/01/2026 08:00:00", "INFO", {}),
+    ]
+    assert lines(execute_query(events, "logs | sort timestamp asc", date_order="DMY")) == [2, 1]
+    assert lines(execute_query(events, "logs | sort timestamp asc", date_order="MDY")) == [1, 2]
+
+def test_reference_year_syslog_sort():
+    events = [
+        LogEvent(1, "a.log", 1, "INFO dec", "Dec  1 08:00:00", "INFO", {}),
+        LogEvent(2, "a.log", 2, "INFO jun", "2026-06-01T08:00:00Z", "INFO", {}),
+    ]
+    result = execute_query(events, "logs | sort timestamp asc", reference_year=2026)
+    assert lines(result) == [2, 1]

@@ -13,7 +13,8 @@ from textual.screen import Screen
 from textual.widgets import DataTable, Footer, Header, Input, Static
 
 from . import __version__
-from .ingest import load_events
+from .extractors import SourceProfile, extract_fields, save_source_profile
+from .ingest import _apply_syslog_years, load_events_with_profile
 from .models import LogEvent
 from .query import QueryError, execute_query, parse_sort_specs, split_pipeline
 
@@ -194,6 +195,8 @@ KEYS
   Ctrl+C / Ctrl+Shift+C / Ctrl+Y copy (query selection, or selected log line/row)
   Ctrl+V paste copied text into the query box
   Terminal paste while results are focused jumps to the query box
+  :profile shows the source profile - :date_order MDY|DMY sets date order
+  :suppress FIELD VALUE hides a value (saved next to the log file)
   F1 or :help toggles this help - Up/Down in the query box recalls history
   Click a results column header to sort by that column
   Hold Shift+drag to select screen text in most terminals (the TUI captures
@@ -248,6 +251,7 @@ class LogScopeApp(App):
         self._selected_row_index: int = 0
         self._history_index: int | None = None
         self._history_draft: str = ""
+        self._profile: SourceProfile | None = None
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -467,9 +471,36 @@ class LogScopeApp(App):
         # Older Textual versions name this message HeaderClicked.
         self._apply_header_sort(event.column_index)
 
+    def _save_profile(self) -> None:
+        if self._profile is not None and self.source_path:
+            try:
+                save_source_profile(Path(self.source_path), self._profile)
+            except Exception:
+                pass
+
+    def _reextract_events(self) -> None:
+        if self._profile is None or not self.events:
+            return
+        rebuilt = []
+        for event in self.events:
+            meta: dict[str, str] = {}
+            ts, lvl, fields = extract_fields(event.raw, profile=self._profile, meta=meta)
+            rebuilt.append(LogEvent(
+                event_id=event.event_id,
+                source=event.source,
+                line_number=event.line_number,
+                raw=event.raw,
+                timestamp=ts,
+                level=lvl,
+                fields=fields,
+                field_meta=meta,
+            ))
+        _apply_syslog_years(rebuilt, self._profile)
+        self.events = rebuilt
+
     def load_file(self, path: str) -> None:
         try:
-            loaded = load_events(path)
+            loaded, self._profile = load_events_with_profile(path)
         except Exception as exc:
             self.query_one("#status", Static).update(f"  [#F87171]Load failed:[/] {exc}")
             return
@@ -504,6 +535,47 @@ class LogScopeApp(App):
         if query.startswith(":open "):
             self.load_file(query[6:].strip().strip('"').strip("'"))
             return
+        if query == ":profile":
+            if self._profile is None:
+                self._set_status("  No source profile loaded")
+            else:
+                hints = sum(len(v) for v in self._profile.position_hints.values())
+                suppressed = sum(len(v) for v in self._profile.suppressions.values())
+                extras = sum(len(v) for v in self._profile.extra_patterns.values())
+                self._set_status(
+                    f"  Profile: date_order={self._profile.date_order or 'auto'} "
+                    f"reference_year={self._profile.reference_year} "
+                    f"template_hints={len(self._profile.position_hints)}({hints}) "
+                    f"suppressions={suppressed} extra_patterns={extras}"
+                )
+            return
+        if query.startswith(":date_order "):
+            value = query.split(None, 1)[1].strip().upper()
+            if value not in {"MDY", "DMY"}:
+                self._set_status("  Usage: :date_order MDY|DMY")
+                return
+            if self._profile is None:
+                self._set_status("  No source profile loaded — open a log file first")
+                return
+            self._profile.date_order = value
+            self._save_profile()
+            self._run_query_string(self.last_query)
+            return
+        if query.startswith(":suppress "):
+            parts = query.split(None, 2)
+            if len(parts) < 3:
+                self._set_status("  Usage: :suppress FIELD VALUE")
+                return
+            if self._profile is None:
+                self._set_status("  No source profile loaded — open a log file first")
+                return
+            field_name = parts[1].lower()
+            suppressed_value = parts[2].strip().strip('"').strip("'")
+            self._profile.suppressions.setdefault(field_name, set()).add(suppressed_value)
+            self._save_profile()
+            self._reextract_events()
+            self._run_query_string(self.last_query)
+            return
         if query == ":help":
             self.action_toggle_help()
             return
@@ -513,7 +585,12 @@ class LogScopeApp(App):
         self._history_draft = ""
         self.last_query = query
         try:
-            result = execute_query(self.events, query)
+            result = execute_query(
+                self.events,
+                query,
+                date_order=self._profile.date_order if self._profile else None,
+                reference_year=self._profile.reference_year if self._profile else None,
+            )
         except QueryError as exc:
             self.query_one("#status", Static).update(f"  [#F87171]Query error:[/] {exc}")
             return
@@ -649,7 +726,9 @@ class LogScopeApp(App):
         extracted = []
         for key, values in fields.items():
             if values:
-                extracted.append(f"  {key}: {', '.join(values[:5])}")
+                method = event.field_meta.get(key) if event.field_meta else None
+                label = f"{key} [{method}]" if method else key
+                extracted.append(f"  {label}: {', '.join(values[:5])}")
         selected.update(
             "[#2DD4BF]  SELECTED EVENT[/]\n\n"
             f"  Source      {Path(event.source).name}\n"

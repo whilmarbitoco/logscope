@@ -32,6 +32,7 @@ _EXTRACTED_FIELDS = {
     "urls", "url_params", "url_param_keys", "emails", "hashes", "domains",
     "http_status_codes", "error_codes", "rce_indicators",
     "uuids", "cve_ids", "mac_addresses", "http_methods",
+    "cidrs", "request_paths", "user_agents",
 }
 _KNOWN_FIELDS = _BUILTIN_FIELDS | _EXTRACTED_FIELDS
 
@@ -48,6 +49,10 @@ _EPOCH_RE = re.compile(r"^\d{10}(?:\.\d+)?$|^\d{13}$|^\d{16}$|^\d{19}$")
 _TIMESTAMP_FORMATS = [
     "%d/%b/%Y:%H:%M:%S %z",
     "%d/%b/%Y:%H:%M:%S",
+    "%a, %d %b %Y %H:%M:%S %z",
+    "%a, %d %b %Y %H:%M:%S",
+    "%d %b %Y %H:%M:%S %z",
+    "%d %b %Y %H:%M:%S",
     "%Y/%m/%d %H:%M:%S.%f",
     "%Y/%m/%d %H:%M:%S",
     "%Y-%m-%d %H:%M:%S.%f",
@@ -59,6 +64,12 @@ _TIMESTAMP_FORMATS = [
     "%Y/%m/%d",
     "%m/%d/%Y",
     "%d/%m/%Y",
+    "%Y.%m.%d %H:%M:%S",
+    "%Y.%m.%d",
+    "%d.%m.%Y %H:%M:%S",
+    "%d.%m.%Y",
+    "%m.%d.%Y %H:%M:%S",
+    "%m.%d.%Y",
 ]
 
 
@@ -122,7 +133,7 @@ def _epoch_to_seconds(text: str) -> float | None:
 
 
 @lru_cache(maxsize=8192)
-def _parse_timestamp(text: str) -> float | None:
+def _parse_timestamp(text: str, date_order: str | None = None, reference_year: int | None = None) -> float | None:
     """Parse an extractor-emitted timestamp string to epoch seconds (float)."""
     value = " ".join(str(text).strip().split())
     if not value:
@@ -141,7 +152,11 @@ def _parse_timestamp(text: str) -> float | None:
         return parsed.timestamp()
 
     normalized = re.sub(r"\bSept\b", "Sep", value)
-    for fmt in _TIMESTAMP_FORMATS:
+    normalized = re.sub(r"\s(GMT|UTC)$", " +0000", normalized)
+    formats = _TIMESTAMP_FORMATS
+    if date_order == "DMY":
+        formats = [f for f in formats if f.startswith("%d")] + [f for f in formats if not f.startswith("%d")]
+    for fmt in formats:
         try:
             parsed = datetime.strptime(normalized, fmt)
         except ValueError:
@@ -150,8 +165,8 @@ def _parse_timestamp(text: str) -> float | None:
 
     # Syslog without year: fixed reference year keeps intra-year ordering.
     try:
-        parsed = datetime.strptime(normalized, "%b %d %H:%M:%S")
-        return parsed.replace(year=2000, tzinfo=timezone.utc).timestamp()
+        parsed = datetime.strptime(normalized + " 2000", "%b %d %H:%M:%S %Y")
+        return parsed.replace(year=reference_year or 2000, tzinfo=timezone.utc).timestamp()
     except ValueError:
         pass
 
@@ -164,12 +179,12 @@ def _parse_timestamp(text: str) -> float | None:
     return None
 
 
-def _typed_compare(actual: str, expected: str, field: str) -> int:
+def _typed_compare(actual: str, expected: str, field: str, date_order: str | None = None, reference_year: int | None = None) -> int:
     """Three-way compare (-1/0/1) with field-aware coercion."""
     field_key = field.lower()
     if field_key == "timestamp":
-        left_ts = _parse_timestamp(actual)
-        right_ts = _parse_timestamp(expected)
+        left_ts = _parse_timestamp(actual, date_order=date_order, reference_year=reference_year)
+        right_ts = _parse_timestamp(expected, date_order=date_order, reference_year=reference_year)
         if left_ts is not None and right_ts is not None:
             return (left_ts > right_ts) - (left_ts < right_ts)
     elif field_key == "level":
@@ -211,7 +226,8 @@ def _validate_field(field: str, valid_fields: set[str]) -> str:
 
 def _eval_comparison(values: list, *, field: str, operator: str, expected: str | None = None,
                      candidates: list[str] | None = None, low: str | None = None,
-                     high: str | None = None, regex: re.Pattern | None = None) -> bool:
+                     high: str | None = None, regex: re.Pattern | None = None,
+                     date_order: str | None = None, reference_year: int | None = None) -> bool:
     present = _present_values(values)
     if operator == "exists":
         return bool(present)
@@ -220,11 +236,11 @@ def _eval_comparison(values: list, *, field: str, operator: str, expected: str |
     if operator == "!=":
         if not present:
             return True
-        return not any(_typed_compare(str(v), expected or "", field) == 0 for v in present)
+        return not any(_typed_compare(str(v), expected or "", field, date_order=date_order, reference_year=reference_year) == 0 for v in present)
     if not present:
         return False
     if operator in {"=", "=="}:
-        return any(_typed_compare(str(v), expected or "", field) == 0 for v in present)
+        return any(_typed_compare(str(v), expected or "", field, date_order=date_order, reference_year=reference_year) == 0 for v in present)
     if operator == "contains":
         needle = (expected or "").casefold()
         return any(needle in str(v).casefold() for v in present)
@@ -232,16 +248,16 @@ def _eval_comparison(values: list, *, field: str, operator: str, expected: str |
         return regex is not None and any(regex.search(str(v)) for v in present)
     if operator == "in":
         options = candidates or []
-        return any(_typed_compare(str(v), option, field) == 0 for v in present for option in options)
+        return any(_typed_compare(str(v), option, field, date_order=date_order, reference_year=reference_year) == 0 for v in present for option in options)
     if operator == "between":
         return any(
-            _typed_compare(str(v), low or "", field) >= 0
-            and _typed_compare(str(v), high or "", field) <= 0
+            _typed_compare(str(v), low or "", field, date_order=date_order, reference_year=reference_year) >= 0
+            and _typed_compare(str(v), high or "", field, date_order=date_order, reference_year=reference_year) <= 0
             for v in present
         )
     if operator in {">", "<", ">=", "<="}:
         def _satisfies(value) -> bool:
-            cmp_result = _typed_compare(str(value), expected or "", field)
+            cmp_result = _typed_compare(str(value), expected or "", field, date_order=date_order, reference_year=reference_year)
             if operator == ">":
                 return cmp_result > 0
             if operator == "<":
@@ -299,13 +315,13 @@ def _parse_filter_operands(tokens: list[str], stage_name: str) -> dict:
     return result
 
 
-def _typed_sort_key(value, field: str) -> tuple[int, float | str]:
+def _typed_sort_key(value, field: str, date_order: str | None = None, reference_year: int | None = None) -> tuple[int, float | str]:
     if isinstance(value, (int, float)) and not isinstance(value, bool):
         return (0, float(value))
     text = str(value).strip()
     field_key = field.lower()
     if field_key == "timestamp":
-        parsed = _parse_timestamp(text)
+        parsed = _parse_timestamp(text, date_order=date_order, reference_year=reference_year)
         if parsed is not None:
             return (0, parsed)
         return (1, text.casefold())
@@ -352,7 +368,7 @@ def _parse_sort_specs(stage: str) -> list[tuple[str, bool]]:
 parse_sort_specs = _parse_sort_specs
 
 
-def _sort_events(events: list[LogEvent], specs: list[tuple[str, bool]]) -> list[LogEvent]:
+def _sort_events(events: list[LogEvent], specs: list[tuple[str, bool]], date_order: str | None = None, reference_year: int | None = None) -> list[LogEvent]:
     current = list(events)
     for field, descending in reversed(specs):
         field_key = field.lower()
@@ -363,13 +379,13 @@ def _sort_events(events: list[LogEvent], specs: list[tuple[str, bool]]) -> list[
             if not present:
                 missing.append(event)
             else:
-                decorated.append((_typed_sort_key(present[0], field_key), event))
+                decorated.append((_typed_sort_key(present[0], field_key, date_order=date_order, reference_year=reference_year), event))
         decorated.sort(key=lambda item: item[0], reverse=descending)
         current = [event for _, event in decorated] + missing
     return current
 
 
-def _sort_rows(rows: list[list[str]], specs: list[tuple[str, bool]], group_field: str) -> list[list[str]]:
+def _sort_rows(rows: list[list[str]], specs: list[tuple[str, bool]], group_field: str, date_order: str | None = None, reference_year: int | None = None) -> list[list[str]]:
     current = list(rows)
     for field, descending in reversed(specs):
         field_key = field.lower()
@@ -381,7 +397,7 @@ def _sort_rows(rows: list[list[str]], specs: list[tuple[str, bool]], group_field
             if value == "" or value == "(empty)":
                 missing.append(row)
             else:
-                decorated.append((_typed_sort_key(value, field_key), row))
+                decorated.append((_typed_sort_key(value, field_key, date_order=date_order, reference_year=reference_year), row))
         decorated.sort(key=lambda item: item[0], reverse=descending)
         current = [row for _, row in decorated] + missing
     return current
@@ -402,7 +418,7 @@ def _sort_description(specs: list[tuple[str, bool]]) -> str:
     return f"Sorted by {rendered}"
 
 
-def execute_query(events: Iterable[LogEvent], query: str) -> QueryResult:
+def execute_query(events: Iterable[LogEvent], query: str, date_order: str | None = None, reference_year: int | None = None) -> QueryResult:
     initial = list(events)
     query = query.strip()
     if not query:
@@ -503,6 +519,8 @@ def execute_query(events: Iterable[LogEvent], query: str) -> QueryResult:
                     low=operands["low"],
                     high=operands["high"],
                     regex=operands["regex"],
+                    date_order=date_order,
+                    reference_year=reference_year,
                 )
                 return (not result) if _negate else result
 
@@ -527,11 +545,11 @@ def execute_query(events: Iterable[LogEvent], query: str) -> QueryResult:
                             f"Unknown field '{field}' for grouped result. "
                             f"Available fields: {group_field}, count"
                         )
-                rows = _sort_rows(rows, specs, group_field or "")
+                rows = _sort_rows(rows, specs, group_field or "", date_order=date_order, reference_year=reference_year)
             else:
                 for field, _desc in specs:
                     _validate_field(field, valid_fields)
-                current = _sort_events(current, specs)
+                current = _sort_events(current, specs, date_order=date_order, reference_year=reference_year)
             description = _sort_description(specs)
 
         elif command == "limit":
