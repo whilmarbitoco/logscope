@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 import re
 from collections.abc import Iterator
 from pathlib import Path
@@ -54,6 +55,39 @@ def iter_events(path: str | Path) -> Iterator[LogEvent]:
             )
 
 
+def _load_layered_saved(resolved: Path) -> dict:
+    """Merge cwd `logscope.json` defaults under the per-log sidecar profile."""
+    layers: list[dict] = []
+    cwd_config = Path.cwd() / "logscope.json"
+    if cwd_config.is_file():
+        try:
+            data = json.loads(cwd_config.read_text(encoding="utf-8"))
+            if isinstance(data, dict):
+                layers.append(data)
+        except Exception:
+            pass
+    layers.append(load_saved_profile_data(resolved))
+
+    merged: dict = {}
+    for layer in layers:
+        for key in ("date_order", "reference_year"):
+            if layer.get(key) is not None:
+                merged[key] = layer[key]
+        for section in ("suppressions", "extra_patterns"):
+            values = layer.get(section)
+            if not isinstance(values, dict):
+                continue
+            target = merged.setdefault(section, {})
+            for field_name, items in values.items():
+                if not isinstance(items, list):
+                    continue
+                bucket = target.setdefault(str(field_name), [])
+                for item in items:
+                    if item not in bucket:
+                        bucket.append(item)
+    return merged
+
+
 def _apply_syslog_years(events: list[LogEvent], profile: SourceProfile) -> None:
     """Anchor year-less syslog timestamps to the profile reference year.
 
@@ -99,7 +133,7 @@ def load_events_with_profile(path: str | Path) -> tuple[list[LogEvent], SourcePr
     with file_path.open("r", encoding="utf-8", errors="replace", newline=None) as handle:
         raw_lines = [line.rstrip("\r\n") for line in handle]
 
-    saved = load_saved_profile_data(resolved)
+    saved = _load_layered_saved(resolved)
     profile = build_source_profile(raw_lines, source_path=resolved, saved=saved)
 
     events: list[LogEvent] = []

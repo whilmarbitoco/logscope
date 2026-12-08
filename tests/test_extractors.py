@@ -1,4 +1,6 @@
-from logscope.extractors import SourceProfile, build_source_profile, extract_fields
+import json
+
+from logscope.extractors import SourceProfile, build_source_profile, extract_fields, write_default_config
 
 def test_extracts_common_indicators():
     timestamp, level, fields = extract_fields(
@@ -247,3 +249,20 @@ def test_date_order_voting():
         "25/12/2026 10:00:00 INFO c",
     ])
     assert profile.date_order == "DMY"
+
+
+def test_write_default_config(tmp_path):
+    import pytest
+
+    target = tmp_path / "logscope.json"
+    write_default_config(target)
+    data = json.loads(target.read_text())
+    assert data["date_order"] is None
+    assert data["reference_year"] is None
+    assert data["suppressions"] == {}
+    assert data["extra_patterns"] == {}
+    with pytest.raises(FileExistsError):
+        write_default_config(target)
+    target.write_text("{}")
+    write_default_config(target, force=True)
+    assert json.loads(target.read_text())["date_order"] is None

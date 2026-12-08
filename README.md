@@ -18,6 +18,39 @@
 
 ## Install
 
+Automated setup (recommended) — creates/reuses a Python 3.12+ virtualenv in
+`.venv`, installs LogScope editable, and puts a `logscope` launcher in
+`~/.local/bin`:
+
+```bash
+bash scripts/install.sh            # runtime install
+bash scripts/install.sh --dev      # also install test dependencies (pytest)
+bash scripts/install.sh --help     # options: --dir, --bin-dir, --python, --no-launcher
+```
+
+Add `--config-gen` to also write a starter `logscope.json` in the directory
+you ran the installer from (`--force` overwrites an existing one). The same
+file can be generated any time with `logscope --config-gen`; LogScope loads
+it as the base profile for logs opened from that directory (per-log
+`<log>.logscope.json` sidecars still take precedence).
+
+The script can also run standalone (outside a checkout): it clones the
+repository to `~/logscope` (override with `--dir` or `$LOGSCOPE_HOME`) and
+sets everything up there.
+
+To update an existing installation (fast-forward pull + dependency and
+launcher refresh):
+
+```bash
+bash scripts/update.sh             # fetch, fast-forward, refresh install
+bash scripts/update.sh --check     # only report whether an update is available
+bash scripts/update.sh --test      # additionally run the test suite afterwards
+```
+
+`update.sh` refuses to run with a dirty working tree unless `--force` is
+passed. Manual installation remains available:
+
+
 ```bash
 git clone https://github.com/whilmarbitoco/logscope.git
 cd logscope

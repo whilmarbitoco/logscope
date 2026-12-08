@@ -4,7 +4,7 @@ import asyncio
 from textual import events
 from textual.widgets import DataTable, Input, Static
 
-from logscope.app import HelpScreen, LogScopeApp
+from logscope.app import HelpScreen, LogScopeApp, main
 
 SAMPLE = (
     "2026-12-01T08:00:00Z INFO ok from 192.168.1.5\n"
@@ -210,3 +210,19 @@ def test_profile_commands_suppress_and_date_order(tmp_path):
             status = app.query_one("#status", Static)
             assert "date_order=DMY" in repr(status.render())
     asyncio.run(run())
+
+
+def test_config_gen_cli(tmp_path, monkeypatch):
+    import sys
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(sys, "argv", ["logscope", "--config-gen"])
+    main()
+    generated = tmp_path / "logscope.json"
+    assert generated.is_file()
+    assert json.loads(generated.read_text())["extra_patterns"] == {}
+    try:
+        main()
+        assert False, "expected SystemExit on existing config"
+    except SystemExit as exc:
+        assert exc.code == 2

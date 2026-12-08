@@ -384,6 +384,14 @@ profile at `<log-file>.logscope.json` beside the log:
 }
 ```
 
+A `logscope.json` in the *current directory* is loaded as the base layer
+under the per-log sidecar: scalar settings (`date_order`,
+`reference_year`) from the sidecar win when set, while `suppressions` and
+`extra_patterns` are merged per field. Generate it with
+`logscope --config-gen` (add `--force` to overwrite) or
+`bash scripts/install.sh --config-gen` during installation. An invalid
+cwd config file is ignored.
+
 - `suppressions`: exact values (case-insensitive) removed from the named
   field after extraction. Applied last, so they win over other extractors.
 - `extra_patterns`: field name → regex list. Each match (capture group 1

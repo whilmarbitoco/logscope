@@ -13,7 +13,7 @@ from textual.screen import Screen
 from textual.widgets import DataTable, Footer, Header, Input, Static
 
 from . import __version__
-from .extractors import SourceProfile, extract_fields, save_source_profile
+from .extractors import SourceProfile, extract_fields, save_source_profile, write_default_config
 from .ingest import _apply_syslog_years, load_events_with_profile
 from .models import LogEvent
 from .query import QueryError, execute_query, parse_sort_specs, split_pipeline
@@ -755,5 +755,23 @@ class LogScopeApp(App):
 def main() -> None:
     parser = argparse.ArgumentParser(description="LogScope interactive log investigation TUI")
     parser.add_argument("file", nargs="?", help="Text-based log file to inspect")
+    parser.add_argument(
+        "--config-gen",
+        action="store_true",
+        help="Generate a starter logscope.json config in the current directory and exit",
+    )
+    parser.add_argument(
+        "--force",
+        action="store_true",
+        help="Overwrite an existing logscope.json with --config-gen",
+    )
     args = parser.parse_args()
+    if args.config_gen:
+        config_path = Path.cwd() / "logscope.json"
+        try:
+            write_default_config(config_path, force=args.force)
+        except FileExistsError:
+            parser.error(f"config already exists: {config_path} (use --force to overwrite)")
+        print(f"Wrote {config_path}")
+        return
     LogScopeApp(initial_file=args.file).run()

@@ -43,3 +43,16 @@ def test_template_profile_applied_on_load(tmp_path):
     assert profile.position_hints
     assert events[0].timestamp == "2026.12.01"
     assert events[0].field_meta.get("timestamps") == "template"
+
+
+def test_cwd_config_applies_as_base_layer(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "logscope.json").write_text(json.dumps({
+        "date_order": "DMY",
+        "suppressions": {"domains": ["example.com"]},
+    }))
+    log = tmp_path / "app.log"
+    log.write_text("INFO visited example.com and other.org\n13/01/2026 INFO dated\n")
+    events, profile = load_events_with_profile(log)
+    assert profile.date_order == "DMY"
+    assert events[0].fields["domains"] == ["other.org"]
