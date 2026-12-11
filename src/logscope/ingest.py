@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import json
 import re
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from pathlib import Path
 
 from .extractors import (
@@ -153,6 +153,59 @@ def load_events_with_profile(path: str | Path) -> tuple[list[LogEvent], SourcePr
             )
         )
     _apply_syslog_years(events, profile)
+    return events, profile
+
+
+def load_events_chunked(
+    path: str | Path,
+    chunk_size: int = 5000,
+    progress: Callable[[int, int], None] | None = None,
+) -> tuple[list[LogEvent], SourceProfile]:
+    """Load events in chunks, reporting ``(done, total)`` progress.
+
+    The source profile only samples the first 5,000 lines, so the file can be
+    streamed instead of being held in memory as raw text.
+    """
+    file_path = _check_file(path)
+    resolved = file_path.resolve()
+    saved = _load_layered_saved(resolved)
+
+    with file_path.open("r", encoding="utf-8", errors="replace", newline=None) as handle:
+        sample = [line.rstrip("\r\n") for _, line in zip(range(5000), handle)]
+    profile = build_source_profile(sample, source_path=resolved, saved=saved)
+
+    with file_path.open("r", encoding="utf-8", errors="replace", newline=None) as handle:
+        total = sum(1 for _ in handle)
+
+    events: list[LogEvent] = []
+    buffer: list[LogEvent] = []
+    with file_path.open("r", encoding="utf-8", errors="replace", newline=None) as handle:
+        for line_number, raw in enumerate(
+            (line.rstrip("\r\n") for line in handle), start=1
+        ):
+            meta: dict[str, str] = {}
+            timestamp, level, fields = extract_fields(raw, profile=profile, meta=meta)
+            buffer.append(
+                LogEvent(
+                    event_id=line_number,
+                    source=str(resolved),
+                    line_number=line_number,
+                    raw=raw,
+                    timestamp=timestamp,
+                    level=level,
+                    fields=fields,
+                    field_meta=meta,
+                )
+            )
+            if len(buffer) >= chunk_size:
+                events.extend(buffer)
+                buffer.clear()
+                if progress is not None:
+                    progress(len(events), total)
+    events.extend(buffer)
+    _apply_syslog_years(events, profile)
+    if progress is not None:
+        progress(len(events), total)
     return events, profile
 
 

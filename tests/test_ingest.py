@@ -1,7 +1,7 @@
 import json
 from datetime import datetime
 
-from logscope.ingest import load_events, load_events_with_profile
+from logscope.ingest import load_events, load_events_chunked, load_events_with_profile
 
 
 def test_syslog_year_rollover(tmp_path):
@@ -56,3 +56,38 @@ def test_cwd_config_applies_as_base_layer(tmp_path, monkeypatch):
     events, profile = load_events_with_profile(log)
     assert profile.date_order == "DMY"
     assert events[0].fields["domains"] == ["other.org"]
+
+
+def test_chunked_load_matches_bulk_load(tmp_path):
+    log = tmp_path / "sample.log"
+    log.write_text(
+        "2026-12-01T08:00:00Z INFO ok from 192.168.1.5\n"
+        "2026-12-01T08:01:00Z ERROR failed login\n"
+        "2026-12-01T07:59:00Z WARNING failed check\n"
+        "2026-12-01T08:02:00Z ERROR failed again\n"
+    )
+    chunked, _ = load_events_chunked(log, chunk_size=2)
+    bulk, _ = load_events_with_profile(log)
+    assert [event.event_id for event in chunked] == [event.event_id for event in bulk]
+    for left, right in zip(chunked, bulk):
+        assert (left.raw, left.timestamp, left.level) == (
+            right.raw,
+            right.timestamp,
+            right.level,
+        )
+        assert left.fields == right.fields
+        assert left.field_meta == right.field_meta
+
+
+def test_chunked_progress_reaches_total(tmp_path):
+    log = tmp_path / "sample.log"
+    log.write_text(
+        "".join(f"2026-12-01T08:00:{i % 60:02d}Z INFO line {i}\n" for i in range(100))
+    )
+    seen = []
+    events, _ = load_events_chunked(
+        log, chunk_size=10, progress=lambda done, total: seen.append((done, total))
+    )
+    assert len(events) == 100
+    assert seen[0] == (10, 100)
+    assert seen[-1] == (100, 100)
