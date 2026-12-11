@@ -12,6 +12,8 @@ from textual.containers import Horizontal, Vertical, VerticalScroll
 from textual.screen import Screen
 from textual.widgets import DataTable, Footer, Header, Input, Static
 
+ASYNC_LOAD_MIN_BYTES = 8 * 1024 * 1024
+
 from . import __version__
 from .extractors import SourceProfile, extract_fields, save_source_profile, write_default_config
 from .ingest import _apply_syslog_years, load_events_with_profile
@@ -252,6 +254,8 @@ class LogScopeApp(App):
         self._history_index: int | None = None
         self._history_draft: str = ""
         self._profile: SourceProfile | None = None
+        self._loading = False
+        self._load_generation = 0
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -500,10 +504,56 @@ class LogScopeApp(App):
 
     def load_file(self, path: str) -> None:
         try:
-            loaded, self._profile = load_events_with_profile(path)
+            size = Path(path).stat().st_size
+        except OSError:
+            size = 0
+        if size >= ASYNC_LOAD_MIN_BYTES:
+            self._load_generation += 1
+            generation = self._load_generation
+            self._loading = True
+            self._set_status(
+                f"  [#4ADE80]Loading[/] {Path(path).name} ({size / 1024 / 1024:.1f} MB)..."
+            )
+            self.run_worker(
+                lambda: self._load_in_worker(path, generation),
+                thread=True,
+                exclusive=True,
+            )
+            return
+        self._load_sync(path)
+
+    def _load_sync(self, path: str) -> None:
+        try:
+            loaded, profile = load_events_with_profile(path)
         except Exception as exc:
+            self._loading = False
             self.query_one("#status", Static).update(f"  [#F87171]Load failed:[/] {exc}")
             return
+        self._loading = False
+        self._apply_load(path, loaded, profile)
+
+    def _load_in_worker(self, path: str, generation: int) -> None:
+        try:
+            loaded, profile = load_events_with_profile(path)
+        except Exception as exc:
+            self.call_from_thread(self._load_failed, generation, exc)
+            return
+        self.call_from_thread(self._load_applied, generation, path, loaded, profile)
+
+    def _load_failed(self, generation: int, exc: Exception) -> None:
+        if generation != self._load_generation:
+            return
+        self._loading = False
+        self.query_one("#status", Static).update(f"  [#F87171]Load failed:[/] {exc}")
+
+    def _load_applied(self, generation: int, path: str, loaded, profile) -> None:
+        if generation != self._load_generation:
+            return
+        self._loading = False
+        self._apply_load(path, loaded, profile)
+
+    def _apply_load(self, path: str, loaded, profile) -> None:
+        self._profile = profile
         self.events = loaded
         self.visible_events = list(loaded)
         self.source_path = str(Path(path).expanduser().resolve())
@@ -531,6 +581,9 @@ class LogScopeApp(App):
     def _run_query_string(self, query_text: str) -> None:
         query = query_text.strip()
         if not query:
+            return
+        if self._loading:
+            self._set_status("  Still loading — please wait.")
             return
         if query.startswith(":open "):
             self.load_file(query[6:].strip().strip('"').strip("'"))
@@ -712,8 +765,12 @@ class LogScopeApp(App):
         )
 
     def update_inspector(self) -> None:
-        selected = self.query_one("#selected", Static)
-        context = self.query_one("#context", Static)
+        try:
+            selected = self.query_one("#selected", Static)
+            context = self.query_one("#context", Static)
+        except Exception:
+            # Widgets can be gone while queued highlight messages drain during teardown.
+            return
         if self.result_rows is not None:
             self._update_row_inspector(selected, context)
             return

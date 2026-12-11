@@ -226,3 +226,25 @@ def test_config_gen_cli(tmp_path, monkeypatch):
         assert False, "expected SystemExit on existing config"
     except SystemExit as exc:
         assert exc.code == 2
+
+
+def test_large_file_loads_in_worker(tmp_path, monkeypatch):
+    import logscope.app as app_module
+
+    monkeypatch.setattr(app_module, "ASYNC_LOAD_MIN_BYTES", 1)
+    lines = SAMPLE.splitlines(keepends=True)
+    log_path = tmp_path / "big.log"
+    log_path.write_text("".join(lines * 50))
+    app = LogScopeApp(initial_file=str(log_path))
+
+    async def run():
+        async with app.run_test(size=(140, 45)) as pilot:
+            for _ in range(200):
+                await pilot.pause(0.02)
+                if not app._loading:
+                    break
+            assert not app._loading
+            assert len(app.events) == len(lines) * 50
+            assert app.visible_events == app.events
+
+    asyncio.run(run())

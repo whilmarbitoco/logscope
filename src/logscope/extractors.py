@@ -167,6 +167,13 @@ def _valid_timestamp_text(text: str) -> bool:
             month_name = "Sep"
         day, hour, minute, second = (int(part) for part in syslog.groups())
         return 1 <= day <= _MONTH_DAYS.get(month_name, 31) and hour <= 23 and minute <= 59 and second <= 59
+    # No supported timestamp format contains '=' or lacks a digit; bail out
+    # before the strptime loop so key=value tokens and plain words are cheap.
+    if "=" in value:
+        return False
+    if not any(char.isdigit() for char in value):
+        return False
+
     iso_candidate = value[:-1] + "+00:00" if value.endswith(("Z", "z")) else value
     try:
         datetime.fromisoformat(iso_candidate)
@@ -238,10 +245,7 @@ def _structured_labelled_values(raw: str) -> dict[str, list]:
             if label in _KNOWN_LABELS:
                 structured.setdefault(label, []).extend(values)
         return structured
-    try:
-        tokens = shlex.split(raw)
-    except ValueError:
-        tokens = raw.split()
+    tokens = _fast_split(raw)
     for token in tokens:
         if "=" not in token:
             continue
@@ -352,6 +356,8 @@ class SourceProfile:
 
 _STRIP_PROFILE_CHARS = "\"'[](){}<>,;"
 
+_EMPTY_VALUES: list[str] = []
+
 
 def _rfc5424_match(raw: str):
     match = re.match(r"^\s*<(\d{1,3})>1\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(\S+)\s+(.*)$", raw.strip())
@@ -402,11 +408,18 @@ def _special_format(raw: str) -> dict | None:
     return _parse_rfc5424(raw) or _parse_cef(raw)
 
 
-def _profile_tokens(raw: str) -> list[str]:
+def _fast_split(raw: str) -> list[str]:
+    """Split a log line into tokens, avoiding shlex when there is nothing to quote."""
+    if '"' not in raw and "'" not in raw and "\\" not in raw:
+        return raw.split()
     try:
         return shlex.split(raw)
     except ValueError:
         return raw.split()
+
+
+def _profile_tokens(raw: str) -> list[str]:
+    return _fast_split(raw)
 
 
 def _strip_profile_token(token: str) -> str:
@@ -422,6 +435,7 @@ def _profile_token_value(token: str) -> str:
     return text
 
 
+@lru_cache(maxsize=16384)
 def _mask_profile_token(token: str) -> str:
     text = _strip_profile_token(token)
     if not text:
@@ -980,6 +994,10 @@ def extract_fields(raw: str, profile: SourceProfile | None = None, meta: dict[st
             if _field_name in fields and isinstance(fields[_field_name], list):
                 _suppressed_folded = {str(v).casefold() for v in _suppressed}
                 fields[_field_name] = [v for v in fields[_field_name] if str(v).casefold() not in _suppressed_folded]
+
+    for _name, _values in fields.items():
+        if not _values:
+            fields[_name] = _EMPTY_VALUES
 
     if meta is not None:
         meta.update({
