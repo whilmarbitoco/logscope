@@ -1,7 +1,12 @@
 import json
 from datetime import datetime
 
-from logscope.ingest import load_events, load_events_chunked, load_events_with_profile
+from logscope.ingest import (
+    load_events,
+    load_events_chunked,
+    load_events_parallel,
+    load_events_with_profile,
+)
 
 
 def test_syslog_year_rollover(tmp_path):
@@ -91,3 +96,33 @@ def test_chunked_progress_reaches_total(tmp_path):
     assert len(events) == 100
     assert seen[0] == (10, 100)
     assert seen[-1] == (100, 100)
+
+
+def test_parallel_load_matches_bulk_load(tmp_path):
+    log = tmp_path / "sample.log"
+    lines = [
+        "2026-12-01T08:00:00Z INFO ok from 192.168.1.5",
+        "2026-12-01T08:01:00Z ERROR failed login from 10.0.0.2",
+        "2026-12-01T07:59:00Z WARNING slow check",
+        "2026-12-01T08:02:00Z ERROR failed again",
+    ]
+    log.write_text("".join(line + "\n" for line in lines for _ in range(20)))
+    parallel, _ = load_events_parallel(log, workers=2, chunk_size=37)
+    bulk, _ = load_events_with_profile(log)
+    assert [event.event_id for event in parallel] == [event.event_id for event in bulk]
+    for left, right in zip(parallel, bulk):
+        assert (left.raw, left.timestamp, left.level, left.fields, left.field_meta) == (
+            right.raw,
+            right.timestamp,
+            right.level,
+            right.fields,
+            right.field_meta,
+        )
+
+
+def test_parallel_with_one_worker_falls_back_to_chunked(tmp_path):
+    log = tmp_path / "sample.log"
+    log.write_text("".join(f"2026-12-01T08:00:00Z INFO line {i}\n" for i in range(50)))
+    parallel, _ = load_events_parallel(log, workers=1)
+    bulk, _ = load_events_with_profile(log)
+    assert [event.event_id for event in parallel] == [event.event_id for event in bulk]

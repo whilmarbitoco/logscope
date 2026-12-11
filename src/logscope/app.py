@@ -17,7 +17,7 @@ ASYNC_LOAD_MIN_BYTES = 8 * 1024 * 1024
 
 from . import __version__
 from .extractors import SourceProfile, extract_fields, save_source_profile, write_default_config
-from .ingest import _apply_syslog_years, load_events_chunked, load_events_with_profile
+from .ingest import (_apply_syslog_years, load_events_chunked, load_events_parallel, load_events_with_profile)
 from .models import LogEvent
 from .query import QueryError, execute_query, parse_sort_specs, split_pipeline
 
@@ -546,10 +546,10 @@ class LogScopeApp(App):
             self.call_from_thread(self._load_progress, generation, path, done, total)
 
         try:
+            loaded, profile = load_events_parallel(path, progress=report)
+        except Exception:
             loaded, profile = load_events_chunked(path, progress=report)
-        except Exception as exc:
-            self.call_from_thread(self._load_failed, generation, exc)
-            return
+        self.call_from_thread(self._load_applied, generation, path, loaded, profile)
         self.call_from_thread(self._load_applied, generation, path, loaded, profile)
 
     def _load_progress(self, generation: int, path: str, done: int, total: int) -> None:

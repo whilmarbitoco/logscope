@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import json
+import multiprocessing
+import os
 import re
 from collections.abc import Callable, Iterator
 from pathlib import Path
@@ -206,6 +208,117 @@ def load_events_chunked(
     _apply_syslog_years(events, profile)
     if progress is not None:
         progress(len(events), total)
+    return events, profile
+
+
+def _offsets_for_lines(path, line_numbers):
+    """Byte offset of the given 1-based line numbers in one pass."""
+    wanted = sorted(line_numbers)
+    offsets = {}
+    index = 0
+    with open(path, "rb") as handle:
+        offset = 0
+        line_number = 1
+        for line in handle:
+            if index < len(wanted) and line_number == wanted[index]:
+                offsets[line_number] = offset
+                index += 1
+                if index == len(wanted):
+                    break
+            offset += len(line)
+            line_number += 1
+    return offsets
+
+
+def _extract_chunk(task):
+    index, path, start_offset, start_line, end_line, profile = task
+    events: list[LogEvent] = []
+    with open(path, "rb") as handle:
+        handle.seek(start_offset)
+        line_number = start_line
+        for raw in handle:
+            if line_number > end_line:
+                break
+            text = raw.decode("utf-8", errors="replace").rstrip("\r\n")
+            meta: dict[str, str] = {}
+            timestamp, level, fields = extract_fields(text, profile=profile, meta=meta)
+            events.append(
+                LogEvent(
+                    event_id=line_number,
+                    source=path,
+                    line_number=line_number,
+                    raw=text,
+                    timestamp=timestamp,
+                    level=level,
+                    fields=fields,
+                    field_meta=meta,
+                )
+            )
+            line_number += 1
+    return index, events, len(events)
+
+
+def load_events_parallel(
+    path: str | Path,
+    workers: int | None = None,
+    chunk_size: int = 50000,
+    progress: Callable[[int, int], None] | None = None,
+) -> tuple[list[LogEvent], SourceProfile]:
+    """Load a file across multiple processes, falling back to chunked loading.
+
+    Chunks are extracted in parallel and reassembled in file order. The profile
+    is built once from the first 5,000 lines and shared with the workers.
+    """
+    file_path = _check_file(path)
+    resolved = file_path.resolve()
+    saved = _load_layered_saved(resolved)
+
+    with file_path.open("r", encoding="utf-8", errors="replace", newline=None) as handle:
+        sample = [line.rstrip("\r\n") for _, line in zip(range(5000), handle)]
+    profile = build_source_profile(sample, source_path=resolved, saved=saved)
+
+    with file_path.open("r", encoding="utf-8", errors="replace", newline=None) as handle:
+        total = sum(1 for _ in handle)
+
+    workers = workers or max(1, min(os.cpu_count() or 1, 4))
+    if workers <= 1 or total <= chunk_size * 2:
+        return load_events_chunked(path, chunk_size=chunk_size, progress=progress)
+
+    spans = max(2, workers * 2)
+    bounds = [total * index // spans for index in range(spans + 1)]
+    starts = [bounds[index] + 1 for index in range(spans)]
+    offsets = _offsets_for_lines(resolved, starts)
+
+    tasks = []
+    for index in range(spans):
+        start_line = bounds[index] + 1
+        end_line = bounds[index + 1]
+        if start_line <= end_line:
+            tasks.append(
+                (index, str(resolved), offsets[start_line], start_line, end_line, profile)
+            )
+
+    events: list[LogEvent] = []
+    pending: dict[int, list[LogEvent]] = {}
+    next_index = 0
+    done_lines = 0
+    context = multiprocessing.get_context("fork")
+    with context.Pool(processes=workers) as pool:
+        for index, chunk_events, count in pool.imap_unordered(_extract_chunk, tasks):
+            pending[index] = chunk_events
+            done_lines += count
+            while next_index in pending:
+                events.extend(pending.pop(next_index))
+                next_index += 1
+            if progress is not None:
+                progress(min(done_lines, total), total)
+
+    for chunk_events in pending.values():
+        events.extend(chunk_events)
+
+    _apply_syslog_years(events, profile)
+    if progress is not None:
+        progress(total, total)
     return events, profile
 
 
