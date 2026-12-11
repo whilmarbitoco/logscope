@@ -122,7 +122,9 @@ def _apply_syslog_years(events: list[LogEvent], profile: SourceProfile) -> None:
             event.fields["timestamps"] = [normalized if value == old_timestamp else value for value in timestamps]
 
 
-def load_events_with_profile(path: str | Path) -> tuple[list[LogEvent], SourceProfile]:
+def load_events_with_profile(
+    path: str | Path, store_meta: bool = True
+) -> tuple[list[LogEvent], SourceProfile]:
     """Load a file with a learned/loaded source profile applied.
 
     Two passes over the raw lines: build the profile (date-order voting,
@@ -151,7 +153,7 @@ def load_events_with_profile(path: str | Path) -> tuple[list[LogEvent], SourcePr
                 timestamp=timestamp,
                 level=level,
                 fields=fields,
-                field_meta=meta,
+                field_meta=meta if store_meta else {},
             )
         )
     _apply_syslog_years(events, profile)
@@ -162,6 +164,7 @@ def load_events_chunked(
     path: str | Path,
     chunk_size: int = 5000,
     progress: Callable[[int, int], None] | None = None,
+    store_meta: bool = True,
 ) -> tuple[list[LogEvent], SourceProfile]:
     """Load events in chunks, reporting ``(done, total)`` progress.
 
@@ -196,7 +199,7 @@ def load_events_chunked(
                     timestamp=timestamp,
                     level=level,
                     fields=fields,
-                    field_meta=meta,
+                    field_meta=meta if store_meta else {},
                 )
             )
             if len(buffer) >= chunk_size:
@@ -231,7 +234,7 @@ def _offsets_for_lines(path, line_numbers):
 
 
 def _extract_chunk(task):
-    index, path, start_offset, start_line, end_line, profile = task
+    index, path, start_offset, start_line, end_line, profile, store_meta = task
     events: list[LogEvent] = []
     with open(path, "rb") as handle:
         handle.seek(start_offset)
@@ -251,7 +254,7 @@ def _extract_chunk(task):
                     timestamp=timestamp,
                     level=level,
                     fields=fields,
-                    field_meta=meta,
+                    field_meta=meta if store_meta else {},
                 )
             )
             line_number += 1
@@ -263,6 +266,7 @@ def load_events_parallel(
     workers: int | None = None,
     chunk_size: int = 50000,
     progress: Callable[[int, int], None] | None = None,
+    store_meta: bool = True,
 ) -> tuple[list[LogEvent], SourceProfile]:
     """Load a file across multiple processes, falling back to chunked loading.
 
@@ -282,7 +286,9 @@ def load_events_parallel(
 
     workers = workers or max(1, min(os.cpu_count() or 1, 4))
     if workers <= 1 or total <= chunk_size * 2:
-        return load_events_chunked(path, chunk_size=chunk_size, progress=progress)
+        return load_events_chunked(
+            path, chunk_size=chunk_size, progress=progress, store_meta=store_meta
+        )
 
     spans = max(2, workers * 2)
     bounds = [total * index // spans for index in range(spans + 1)]
@@ -295,7 +301,15 @@ def load_events_parallel(
         end_line = bounds[index + 1]
         if start_line <= end_line:
             tasks.append(
-                (index, str(resolved), offsets[start_line], start_line, end_line, profile)
+                (
+                    index,
+                    str(resolved),
+                    offsets[start_line],
+                    start_line,
+                    end_line,
+                    profile,
+                    store_meta,
+                )
             )
 
     events: list[LogEvent] = []

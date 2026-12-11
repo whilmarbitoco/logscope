@@ -14,6 +14,7 @@ from textual.screen import Screen
 from textual.widgets import DataTable, Footer, Header, Input, Static
 
 ASYNC_LOAD_MIN_BYTES = 8 * 1024 * 1024
+COMPACT_META_MIN_BYTES = 32 * 1024 * 1024
 
 from . import __version__
 from .extractors import SourceProfile, extract_fields, save_source_profile, write_default_config
@@ -257,6 +258,7 @@ class LogScopeApp(App):
         self._profile: SourceProfile | None = None
         self._loading = False
         self._load_generation = 0
+        self._compact_meta = False
 
     def compose(self) -> ComposeResult:
         yield Header()
@@ -498,7 +500,7 @@ class LogScopeApp(App):
                 timestamp=ts,
                 level=lvl,
                 fields=fields,
-                field_meta=meta,
+                field_meta=meta if not self._compact_meta else {},
             ))
         _apply_syslog_years(rebuilt, self._profile)
         self.events = rebuilt
@@ -546,9 +548,17 @@ class LogScopeApp(App):
             self.call_from_thread(self._load_progress, generation, path, done, total)
 
         try:
-            loaded, profile = load_events_parallel(path, progress=report)
+            store_meta = Path(path).stat().st_size < COMPACT_META_MIN_BYTES
+        except OSError:
+            store_meta = True
+        try:
+            loaded, profile = load_events_parallel(
+                path, progress=report, store_meta=store_meta
+            )
         except Exception:
-            loaded, profile = load_events_chunked(path, progress=report)
+            loaded, profile = load_events_chunked(
+                path, progress=report, store_meta=store_meta
+            )
         self.call_from_thread(self._load_applied, generation, path, loaded, profile)
         self.call_from_thread(self._load_applied, generation, path, loaded, profile)
 
@@ -575,6 +585,11 @@ class LogScopeApp(App):
 
     def _apply_load(self, path: str, loaded, profile) -> None:
         self._profile = profile
+        self._compact_meta = False
+        try:
+            self._compact_meta = Path(path).stat().st_size >= COMPACT_META_MIN_BYTES
+        except OSError:
+            pass
         self.events = loaded
         self.visible_events = list(loaded)
         self.source_path = str(Path(path).expanduser().resolve())
@@ -801,10 +816,14 @@ class LogScopeApp(App):
             context.update("  [#E879F9]CONTEXT[/]\n\n  No context available.")
             return
         fields = event.fields
+        meta = event.field_meta
+        if not meta and self._profile is not None:
+            meta = {}
+            extract_fields(event.raw, profile=self._profile, meta=meta)
         extracted = []
         for key, values in fields.items():
             if values:
-                method = event.field_meta.get(key) if event.field_meta else None
+                method = meta.get(key) if meta else None
                 label = f"{key} [{method}]" if method else key
                 extracted.append(f"  {label}: {', '.join(values[:5])}")
         selected.update(

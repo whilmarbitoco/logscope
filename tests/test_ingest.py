@@ -126,3 +126,21 @@ def test_parallel_with_one_worker_falls_back_to_chunked(tmp_path):
     parallel, _ = load_events_parallel(log, workers=1)
     bulk, _ = load_events_with_profile(log)
     assert [event.event_id for event in parallel] == [event.event_id for event in bulk]
+
+
+def test_parallel_can_omit_field_meta(tmp_path):
+    log = tmp_path / "sample.log"
+    lines = [
+        "2026-12-01T08:00:00Z INFO ok from 192.168.1.5",
+        "2026-12-01T08:01:00Z ERROR failed login from 10.0.0.2",
+        "2026-12-01T07:59:00Z WARNING slow check",
+        "2026-12-01T08:02:00Z ERROR failed again",
+    ]
+    log.write_text("".join(line + "\n" for line in lines for _ in range(20)))
+    compact, _ = load_events_parallel(log, workers=2, chunk_size=37, store_meta=False)
+    bulk, _ = load_events_with_profile(log)
+    assert all(event.field_meta == {} for event in compact)
+    for left, right in zip(compact, bulk):
+        assert left.fields == right.fields
+        assert left.timestamp == right.timestamp
+        assert left.level == right.level
